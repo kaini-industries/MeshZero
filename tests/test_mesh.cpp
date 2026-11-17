@@ -94,6 +94,22 @@ meshtastic_FromRadio lora_frame(meshtastic_Config_LoRaConfig_RegionCode region)
     return msg;
 }
 
+meshtastic_FromRadio config_frame(pb_size_t config_tag)
+{
+    meshtastic_FromRadio msg         = meshtastic_FromRadio_init_zero;
+    msg.which_payload_variant        = meshtastic_FromRadio_config_tag;
+    msg.config.which_payload_variant = config_tag;
+    return msg;
+}
+
+meshtastic_FromRadio module_frame(pb_size_t module_tag)
+{
+    meshtastic_FromRadio msg               = meshtastic_FromRadio_init_zero;
+    msg.which_payload_variant              = meshtastic_FromRadio_moduleConfig_tag;
+    msg.moduleConfig.which_payload_variant = module_tag;
+    return msg;
+}
+
 meshtastic_FromRadio packet_frame(uint32_t from, uint32_t to, meshtastic_PortNum port, const std::string& payload,
                                   uint32_t id = 0, uint32_t request_id = 0, uint8_t channel = 0)
 {
@@ -116,6 +132,11 @@ meshtastic_FromRadio packet_frame(uint32_t from, uint32_t to, meshtastic_PortNum
 meshtastic_FromRadio text_frame(uint32_t from, uint32_t to, const std::string& text, uint32_t id, uint8_t channel = 0)
 {
     return packet_frame(from, to, meshtastic_PortNum_TEXT_MESSAGE_APP, text, id, 0, channel);
+}
+
+meshtastic_FromRadio nodeinfo_frame(uint32_t from, const meshtastic_User& user)
+{
+    return packet_frame(from, kBroadcast, meshtastic_PortNum_NODEINFO_APP, pb_encode_msg(meshtastic_User_fields, user), 7);
 }
 
 meshtastic_FromRadio routing_frame(uint32_t from, uint32_t request_id, meshtastic_Routing_Error error)
@@ -215,6 +236,17 @@ public:
         return pump(mesh, [&mesh] { return mesh.ready(); });
     }
 
+    // Makes the model ask for the configuration again and answers with `config`.
+    bool resync(Mesh& mesh, std::vector<meshtastic_FromRadio> config)
+    {
+        config_            = std::move(config);
+        const int answered = syncs_;
+        mesh.resync();
+        if (!pump(mesh, [this, answered] { return syncs_ > answered; })) return false;
+        settle(mesh);  // let the model read the answer
+        return true;
+    }
+
     // Packets the model sent on the given port, oldest first.
     std::vector<meshtastic_MeshPacket> packets(meshtastic_PortNum port) const
     {
@@ -245,11 +277,13 @@ private:
         done.which_payload_variant = meshtastic_FromRadio_config_complete_id_tag;
         done.config_complete_id    = msg.want_config_id;
         send(done);
+        ++syncs_;
     }
 
     int listen_fd_ = -1;
     int fd_        = -1;
     uint16_t port_ = 0;
+    int syncs_     = 0;
     FrameParser parser_;
     std::vector<meshtastic_FromRadio> config_;
 };
@@ -417,6 +451,120 @@ void test_frames_without_link()
     remove_state(dir);
 }
 
+// Finding 12: a known node's public key is pinned, as in the firmware.
+void test_key_pinning()
+{
+    const meshtastic_User anna      = make_user("ANNA", "Anna Rooftop", 0xa1);
+    const meshtastic_User anna_new  = make_user("ANNA", "Anna Renamed", 0xa1);
+    const meshtastic_User imposter  = make_user("ANNA", "Anna Rooftop", 0x66);
+    const meshtastic_User keyless   = make_user("ANNA", "Anna Rooftop");
+    const meshtastic_User self      = make_user("MZ01", "MeshZero Dev", 0x01);
+    const meshtastic_User self_copy = make_user("EVIL", "Copycat", 0x01);
+
+    CHECK(accept_user_update(nullptr, anna, &self));       // first sighting
+    CHECK(accept_user_update(&keyless, anna, &self));      // a known node gains a key
+    CHECK(accept_user_update(&anna, anna_new, &self));     // same key, new name
+    CHECK(!accept_user_update(&anna, imposter, &self));    // different key
+    CHECK(!accept_user_update(&anna, keyless, &self));     // key withdrawn
+    CHECK(accept_user_update(&keyless, keyless, &self));   // no keys involved at all
+    CHECK(!accept_user_update(nullptr, self_copy, &self)); // somebody advertising our key
+    CHECK(accept_user_update(nullptr, anna, nullptr));
+
+    const std::string dir = fresh_state();
+    {
+        Service service;
+        Mesh mesh;
+        CHECK(service.sync(mesh));
+
+        // The same key may rename the node.
+        mesh.handle_frame(encode(nodeinfo_frame(kAnna, anna_new)));
+        CHECK(mesh.long_name(kAnna) == "Anna Renamed");
+
+        // Another key, or none, changes nothing: neither the key nor the name.
+        meshtastic_User fake = make_user("FAKE", "Not Anna", 0x66);
+        mesh.handle_frame(encode(nodeinfo_frame(kAnna, fake)));
+        CHECK(mesh.long_name(kAnna) == "Anna Renamed" && mesh.short_name(kAnna) == "ANNA");
+        CHECK(mesh.node(kAnna)->user.public_key.bytes[0] == 0xa1);
+        mesh.handle_frame(encode(nodeinfo_frame(kAnna, make_user("FAKE", "Not Anna"))));
+        CHECK(mesh.long_name(kAnna) == "Anna Renamed");
+        CHECK(mesh.node(kAnna)->user.public_key.size == 32);
+
+        // The rejected packet still shows that something is transmitting.
+        CHECK(mesh.node(kAnna)->last_heard != 0);
+
+        // A new node is learned, key and all.
+        constexpr uint32_t kCleo = 0xa1b2c304;
+        mesh.handle_frame(encode(nodeinfo_frame(kCleo, make_user("CLEO", "Cleo", 0xc4))));
+        CHECK(mesh.long_name(kCleo) == "Cleo" && mesh.node(kCleo)->user.public_key.size == 32);
+
+        // NodeInfo that claims to come from this device is ignored.
+        mesh.handle_frame(encode(nodeinfo_frame(kMe, make_user("EVIL", "Not me", 0x01))));
+        CHECK(mesh.long_name(kMe) == "MeshZero Dev");
+        // So is a stranger advertising this device's key.
+        mesh.handle_frame(encode(nodeinfo_frame(0x0badcafe, self_copy)));
+        CHECK(mesh.node(0x0badcafe) == nullptr || !mesh.node(0x0badcafe)->has_user);
+
+        // What the radio itself reports is authoritative: it has applied the
+        // same rule already, and a node can be removed and met again.
+        mesh.handle_frame(encode(node_frame(kAnna, "ANNA", "Anna Rekeyed", 0x77)));
+        CHECK(mesh.long_name(kAnna) == "Anna Rekeyed" && mesh.node(kAnna)->user.public_key.bytes[0] == 0x77);
+    }
+    remove_state(dir);
+}
+
+// Finding 17: settings pages only open on what the radio actually sent.
+void test_config_presence()
+{
+    const std::string dir = fresh_state();
+    {
+        Service service;
+        Mesh mesh;
+        CHECK(!mesh.has_config(meshtastic_Config_lora_tag) && !mesh.has_channel(0) && !mesh.has_owner());
+
+        std::vector<meshtastic_FromRadio> config = default_config();
+        config.push_back(config_frame(meshtastic_Config_security_tag));
+        config.push_back(module_frame(meshtastic_ModuleConfig_mqtt_tag));
+        CHECK(service.sync(mesh, config));
+        CHECK(mesh.has_owner());
+        CHECK(mesh.has_config(meshtastic_Config_lora_tag) && mesh.has_config(meshtastic_Config_security_tag));
+        CHECK(!mesh.has_config(meshtastic_Config_device_tag) && !mesh.has_config(meshtastic_Config_position_tag));
+        CHECK(mesh.has_module_config(meshtastic_ModuleConfig_mqtt_tag));
+        CHECK(!mesh.has_module_config(meshtastic_ModuleConfig_telemetry_tag));
+        CHECK(!mesh.has_config(9999) && !mesh.has_module_config(9999));
+        CHECK(mesh.has_channel(0) && mesh.has_channel(1) && !mesh.has_channel(2));
+        CHECK(!mesh.has_channel(-1) && !mesh.has_channel(kMaxChannels));
+
+        // A later sync that leaves a section out (a radio that was reset, or
+        // replaced) must not leave the old values looking current.
+        CHECK(service.resync(mesh, {my_info_frame(kMe), node_frame(kMe, "MZ01", "MeshZero Dev", 0x01),
+                                    channel_frame(0, meshtastic_Channel_Role_PRIMARY, ""),
+                                    config_frame(meshtastic_Config_device_tag)}));
+        CHECK(mesh.ready());
+        CHECK(mesh.has_config(meshtastic_Config_device_tag));
+        CHECK(!mesh.has_config(meshtastic_Config_lora_tag) && !mesh.has_config(meshtastic_Config_security_tag));
+        CHECK(!mesh.has_module_config(meshtastic_ModuleConfig_mqtt_tag));
+        CHECK(mesh.has_channel(0) && !mesh.has_channel(1));
+
+        // A section pushed between syncs counts as received.
+        mesh.handle_frame(encode(lora_frame(meshtastic_Config_LoRaConfig_RegionCode_US)));
+        CHECK(mesh.has_config(meshtastic_Config_lora_tag));
+        mesh.handle_frame(encode(channel_frame(3, meshtastic_Channel_Role_SECONDARY, "Hiking")));
+        CHECK(mesh.has_channel(3));
+    }
+    remove_state(dir);
+
+    // Saving the security page without the private key would make the
+    // firmware generate a new identity.
+    meshtastic_Config_SecurityConfig security = meshtastic_Config_SecurityConfig_init_zero;
+    security.public_key.size                  = 32;
+    CHECK(!security_save_error(security, false).empty());
+    CHECK(security_save_error(security, true).empty());  // licensed operators have no keys
+    security.private_key.size = 32;
+    CHECK(security_save_error(security, false).empty());
+    security.private_key.size = 16;
+    CHECK(!security_save_error(security, false).empty());
+}
+
 }  // namespace
 
 int main()
@@ -425,6 +573,8 @@ int main()
     test_incoming_text();
     test_send_and_ack();
     test_frames_without_link();
+    test_key_pinning();
+    test_config_presence();
     if (failures == 0) printf("all tests passed\n");
     return failures == 0 ? 0 : 1;
 }

@@ -94,10 +94,12 @@ constexpr int kHelpH = kContentH - 7 * ui::kRowH;
 
 class EditorScreen : public Screen {
 public:
-    EditorScreen(App& a, std::string title, std::vector<Field> fields, std::function<void()> save, std::string saved_note)
+    EditorScreen(App& a, std::string title, std::vector<Field> fields, std::function<void()> save, std::string saved_note,
+                 EditorHooks hooks)
         : Screen(a), title_(std::move(title)), fields_(std::move(fields)), save_(std::move(save)),
-          saved_note_(std::move(saved_note))
+          saved_note_(std::move(saved_note)), hooks_(std::move(hooks))
     {
+        if (hooks_.source) source_seen_ = hooks_.source();
         list_ = std::make_unique<ui::ListView>(root, 0, 0, kContentW, kContentH - kHelpH);
         lv_obj_t* line = ui::box(root);
         lv_obj_set_pos(line, 0, kContentH - kHelpH);
@@ -117,6 +119,7 @@ public:
 
     void refresh() override
     {
+        follow_model();
         std::vector<ui::ListItem> items;
         for (const Field& f : fields_) {
             ui::ListItem it;
@@ -270,11 +273,37 @@ private:
         return s.substr(0, n);
     }
 
+    // The settings can change while the page is open: another client saved
+    // them, or the radio restarted with different ones. A page nobody has
+    // edited simply shows the new values. An edited one keeps the user's work
+    // and says so, because saving it now overwrites the other change.
+    void follow_model()
+    {
+        if (!hooks_.source) return;
+        std::string now = hooks_.source();
+        if (now == source_seen_) return;
+        source_seen_ = std::move(now);
+        if (hooks_.own_change && *hooks_.own_change) {
+            *hooks_.own_change = false;
+        } else if (!dirty_) {
+            if (hooks_.reload) hooks_.reload();
+        } else {
+            app.toast("Changed by another client", true);
+        }
+    }
+
     void save_and_close()
     {
         if (!mesh.ready()) {
             app.toast("Radio offline. Not saved.", true);
             return;
+        }
+        if (hooks_.check) {
+            const std::string problem = hooks_.check();
+            if (!problem.empty()) {
+                app.toast(problem, true);
+                return;
+            }
         }
         if (save_) save_();
         dirty_ = false;
@@ -286,6 +315,8 @@ private:
     std::vector<Field> fields_;
     std::function<void()> save_;
     std::string saved_note_;
+    EditorHooks hooks_;
+    std::string source_seen_;
     std::unique_ptr<ui::ListView> list_;
     lv_obj_t* help_ = nullptr;
     bool dirty_     = false;
@@ -294,9 +325,9 @@ private:
 }  // namespace
 
 std::unique_ptr<Screen> make_editor(App& app, const std::string& title, std::vector<Field> fields,
-                                    std::function<void()> save, const std::string& saved_note)
+                                    std::function<void()> save, const std::string& saved_note, EditorHooks hooks)
 {
-    return std::make_unique<EditorScreen>(app, title, std::move(fields), std::move(save), saved_note);
+    return std::make_unique<EditorScreen>(app, title, std::move(fields), std::move(save), saved_note, std::move(hooks));
 }
 
 }  // namespace mz
