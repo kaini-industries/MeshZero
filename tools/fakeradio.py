@@ -8,7 +8,7 @@ positions, channel chatter, acknowledgements, replies to direct messages and
 traceroute answers. Configuration changes are remembered for the session.
 
     pip install meshtastic
-    tools/fakeradio.py [--port 4404] [--quiet-mesh] [--no-region]
+    tools/fakeradio.py [--port 4404] [--quiet-mesh] [--no-region] [--nodes 200] [--chatter-rate 2]
 """
 import argparse
 import random
@@ -47,6 +47,22 @@ CHATTER = [
 
 REPLIES = ["Got it, thanks!", "On my way.", "Reading you fine here.", "Can you repeat that?"]
 
+BUSY_TEXTS = ["Anyone copy?", "Signal check", "73 from the dunes", "Battery swap done", "Heading out now"]
+
+
+def build_nodes(count):
+    """The scripted nodes above, cut or padded with generated ones to `count` nodes besides this device."""
+    nodes = list(NODES[:count])
+    rng = random.Random(1262)  # the same mesh on every run
+    models = ["HELTEC_V3", "T_DECK", "RAK4631", "T_ECHO", "TBEAM", "STATION_G2"]
+    for i in range(len(nodes), count):
+        offset = (rng.uniform(-0.4, 0.4), rng.uniform(-0.6, 0.6)) if i % 5 else None
+        hops = rng.choice([0, 0, 1, 1, 2, 3])
+        snr = rng.choice([6.5, -3.25, 9.75]) if hops == 0 else 0
+        nodes.append((0xB0000000 + i, "N%03d" % i, "Node %d" % i, rng.choice(models), offset, hops, snr,
+                      rng.randrange(5, 102), i % 7 != 0))
+    return nodes
+
 
 class Radio:
     def __init__(self, args):
@@ -56,6 +72,7 @@ class Radio:
         self.owner_long = "MeshZero Dev"
         self.owner_short = "MZ01"
         self.packet_id = random.randrange(1, 1 << 30)
+        self.nodes = build_nodes(max(0, args.nodes - 1))
 
         self.lora = config_pb2.Config.LoRaConfig(
             use_preset=True, hop_limit=3, tx_enabled=True, tx_power=0,
@@ -131,7 +148,7 @@ class Radio:
     def other_nodes(self):
         now = int(time.time())
         out = []
-        for i, (num, short, long_name, hw, offset, hops, snr, battery, has_key) in enumerate(NODES):
+        for i, (num, short, long_name, hw, offset, hops, snr, battery, has_key) in enumerate(self.nodes):
             info = mesh_pb2.NodeInfo(num=num, snr=snr, last_heard=now - (40 + i * 510), hops_away=hops)
             info.user.CopyFrom(self.user(num, short, long_name, hw, has_key))
             if offset:
@@ -189,7 +206,7 @@ class Radio:
     def on_packet(self, packet):
         port = packet.decoded.portnum
         dest = packet.to
-        known = {n[0]: n for n in NODES}
+        known = {n[0]: n for n in self.nodes}
         if port == portnums_pb2.ADMIN_APP:
             self.on_admin(packet)
             return
@@ -243,12 +260,43 @@ class Radio:
         self.ack(MY_NUM, packet.id, delay=0.1)
 
     # ---------------------------------------------------------- activity
+    def busy(self):
+        """A busy mesh: packets from random nodes at a steady rate, for as long as the radio runs."""
+        if not self.nodes:
+            return
+        rng = random.Random(4404)
+        while True:
+            time.sleep(1.0 / self.args.chatter_rate)
+            index = rng.randrange(len(self.nodes))
+            num, short, long_name, hw, offset, hops, snr, battery, has_key = self.nodes[index]
+            kind = rng.random()
+            if kind < 0.2:
+                port, payload = portnums_pb2.TEXT_MESSAGE_APP, rng.choice(BUSY_TEXTS).encode()
+            elif kind < 0.5 and offset:
+                position = mesh_pb2.Position(latitude_i=int((HOME[0] + offset[0] + rng.uniform(-0.002, 0.002)) * 1e7),
+                                             longitude_i=int((HOME[1] + offset[1] + rng.uniform(-0.002, 0.002)) * 1e7),
+                                             altitude=3 + index * 4, time=int(time.time()))
+                port, payload = portnums_pb2.POSITION_APP, position.SerializeToString()
+            elif kind < 0.8:
+                metrics = telemetry_pb2.Telemetry(time=int(time.time()))
+                metrics.device_metrics.battery_level = max(1, battery - rng.randrange(3))
+                metrics.device_metrics.channel_utilization = rng.uniform(2, 25)
+                metrics.device_metrics.air_util_tx = rng.uniform(0.1, 3)
+                port, payload = portnums_pb2.TELEMETRY_APP, metrics.SerializeToString()
+            else:
+                port, payload = portnums_pb2.NODEINFO_APP, self.user(num, short, long_name, hw, has_key).SerializeToString()
+            self.deliver(num, BROADCAST, port, payload, hops=hops, snr=snr or rng.choice([6.5, -3.25, 9.0]))
+
     def background(self):
+        if self.args.chatter_rate > 0:
+            threading.Thread(target=self.busy, daemon=True).start()
         time.sleep(self.args.chatter_delay)
         for sender, text in CHATTER:
             if self.args.quiet_mesh:
                 return
-            hops = {n[0]: n[5] for n in NODES}[sender]
+            hops = {n[0]: n[5] for n in self.nodes}.get(sender)
+            if hops is None:
+                continue
             self.deliver(sender, BROADCAST, portnums_pb2.TEXT_MESSAGE_APP, text.encode(), hops=hops,
                          snr=random.choice([6.5, -3.25, 9.0]))
             time.sleep(self.args.chatter_gap)
@@ -258,11 +306,12 @@ class Radio:
         stats.local_stats.num_packets_tx = 57
         stats.local_stats.num_tx_relay = 21
         stats.local_stats.num_online_nodes = 6
-        stats.local_stats.num_total_nodes = 9
+        stats.local_stats.num_total_nodes = len(self.nodes) + 1
         stats.local_stats.noise_floor = -104
         self.deliver(MY_NUM, MY_NUM, portnums_pb2.TELEMETRY_APP, stats.SerializeToString())
-        self.deliver(0xA1B2C302, MY_NUM, portnums_pb2.TEXT_MESSAGE_APP, b"Hey, are you bringing the antenna tonight?",
-                     delay=1.0, pki=True)
+        if any(n[0] == 0xA1B2C302 for n in self.nodes):
+            self.deliver(0xA1B2C302, MY_NUM, portnums_pb2.TEXT_MESSAGE_APP,
+                         b"Hey, are you bringing the antenna tonight?", delay=1.0, pki=True)
 
     def serve(self):
         server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -315,4 +364,8 @@ if __name__ == "__main__":
     parser.add_argument("--no-region", action="store_true", help="start with the LoRa region unset")
     parser.add_argument("--chatter-delay", type=float, default=2.0)
     parser.add_argument("--chatter-gap", type=float, default=0.7)
+    parser.add_argument("--nodes", type=int, default=len(NODES) + 1,
+                        help="size of the simulated mesh, this device included (default %(default)s)")
+    parser.add_argument("--chatter-rate", type=float, default=0.0,
+                        help="packets per second from random nodes, to simulate a busy mesh (default: none)")
     Radio(parser.parse_args()).serve()

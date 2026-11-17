@@ -245,7 +245,7 @@ void Mesh::poll()
             const ssize_t n = recv(fd_, buf, sizeof(buf), 0);
             if (n > 0) {
                 last_rx_ms_ = now;
-                parser_.feed(buf, static_cast<size_t>(n), [this](const std::string& p) { on_frame(p); });
+                parser_.feed(buf, static_cast<size_t>(n), [this](const std::string& p) { handle_frame(p); });
             } else if (n == 0) {
                 disconnect("closed");
                 return;
@@ -289,7 +289,7 @@ void Mesh::poll()
 
 // ----------------------------------------------------------------- frames
 
-void Mesh::on_frame(const std::string& payload)
+void Mesh::handle_frame(const std::string& payload)
 {
     meshtastic_FromRadio msg = meshtastic_FromRadio_init_zero;
     if (!pb_decode_msg(meshtastic_FromRadio_fields, payload, msg)) return;

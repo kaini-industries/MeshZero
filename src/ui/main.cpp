@@ -43,8 +43,16 @@ void usage()
            "  --display KIND       fbdev, sdl or headless (default: fbdev on the device)\n"
            "  --fb PATH            framebuffer device (default: the built-in LCD)\n"
            "  --zoom N             SDL window scale (default 3)\n"
-           "  --script FILE        headless automation: 'wait MS', 'key NAME', 'type TEXT',\n"
-           "                       'shot FILE.png', 'quit' (one command per line)\n"
+           "  --script FILE        headless automation, one command per line:\n"
+           "                         wait MS              run for that long\n"
+           "                         wait-sync [MS]       run until the radio is synced (default 30000)\n"
+           "                         key NAME...          press keys; NAME*N presses one N times\n"
+           "                         type TEXT            type text\n"
+           "                         shot FILE.png        save a screenshot\n"
+           "                         stats-reset          start counting redrawn pixels from zero\n"
+           "                         expect-flush-max N   fail when more than N pixels were redrawn\n"
+           "                                              since the last stats-reset\n"
+           "                         quit\n"
            "  --version\n",
            MESHZERO_VERSION);
 }
@@ -78,6 +86,7 @@ int run_script(const std::string& path, App& app, Mesh& mesh)
         fprintf(stderr, "meshzero: cannot read script %s\n", path.c_str());
         return 2;
     }
+    int rc = 0;  // a failed check does not stop the run, so every budget gets reported
     std::string line;
     while (std::getline(in, line)) {
         line = trim(line);
@@ -90,18 +99,51 @@ int run_script(const std::string& path, App& app, Mesh& mesh)
         arg = trim(arg);
         if (cmd == "wait") {
             if (!pump(app, mesh, nullptr, static_cast<uint64_t>(atoi(arg.c_str())))) return 0;
+        } else if (cmd == "wait-sync") {
+            const uint64_t limit = arg.empty() ? 30000 : static_cast<uint64_t>(atoi(arg.c_str()));
+            const uint64_t until = now_ms() + limit;
+            while (!mesh.ready()) {
+                if (now_ms() >= until) {
+                    fprintf(stderr, "meshzero: the radio did not sync within %llu ms\n",
+                            static_cast<unsigned long long>(limit));
+                    return 1;
+                }
+                if (!pump(app, mesh, nullptr, 50)) return 0;
+            }
         } else if (cmd == "key") {
             std::istringstream names(arg);
             std::string name;
             while (names >> name) {
+                // "down*40" presses the key forty times.
+                int count         = 1;
+                const size_t star = name.find('*');
+                if (star != std::string::npos && star > 0) {
+                    count = atoi(name.substr(star + 1).c_str());
+                    name  = name.substr(0, star);
+                }
                 Key key;
-                if (!key_from_name(name, key)) {
+                if (count < 1 || !key_from_name(name, key)) {
                     fprintf(stderr, "meshzero: unknown key '%s'\n", name.c_str());
                     return 2;
                 }
-                app.handle_key(key);
-                pump(app, mesh, nullptr, 30);
+                for (int n = 0; n < count; ++n) {
+                    app.handle_key(key);
+                    pump(app, mesh, nullptr, 30);
+                }
             }
+        } else if (cmd == "stats-reset") {
+            pump(app, mesh, nullptr, 60);  // let what is already queued be drawn first
+            display_stats_reset();
+        } else if (cmd == "expect-flush-max") {
+            pump(app, mesh, nullptr, 60);
+            const DisplayStats stats = display_stats();
+            const uint64_t limit     = strtoull(arg.c_str(), nullptr, 10);
+            const bool ok            = stats.pixels <= limit;
+            fprintf(ok ? stdout : stderr, "meshzero: %s: flushed %llu px in %llu areas, limit %llu px\n",
+                    ok ? "flush budget ok" : "flush budget exceeded", static_cast<unsigned long long>(stats.pixels),
+                    static_cast<unsigned long long>(stats.flushes), static_cast<unsigned long long>(limit));
+            fflush(stdout);
+            if (!ok) rc = 1;
         } else if (cmd == "type") {
             for (const char c : arg) {
                 Key key;
@@ -117,13 +159,13 @@ int run_script(const std::string& path, App& app, Mesh& mesh)
                 return 2;
             }
         } else if (cmd == "quit") {
-            return 0;
+            return rc;
         } else {
             fprintf(stderr, "meshzero: unknown script command '%s'\n", cmd.c_str());
             return 2;
         }
     }
-    return 0;
+    return rc;
 }
 
 }  // namespace

@@ -21,6 +21,8 @@ lv_display_t* g_disp  = nullptr;
 bool g_quit           = false;
 std::vector<uint8_t> g_frame;  // headless: RGB565 framebuffer
 std::deque<Key> g_backend_keys;
+DisplayStats g_stats;
+bool g_count_flushes = true;
 
 // The built-in LCD is not always fb0 (HDMI can take that slot).
 std::string detect_framebuffer()
@@ -34,8 +36,12 @@ std::string detect_framebuffer()
     return "/dev/fb0";
 }
 
-void headless_flush(lv_display_t* disp, const lv_area_t*, uint8_t*)
+void headless_flush(lv_display_t* disp, const lv_area_t* area, uint8_t*)
 {
+    if (g_count_flushes && area) {
+        ++g_stats.flushes;
+        g_stats.pixels += lv_area_get_size(area);
+    }
     lv_display_flush_ready(disp);
 }
 
@@ -267,9 +273,21 @@ void display_poll_keys(std::deque<Key>& out)
 bool display_screenshot(const std::string& path)
 {
     if (g_kind != DisplayKind::Headless) return false;
+    g_count_flushes = false;
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(g_disp);
+    g_count_flushes = true;
     return write_png(path, g_frame.data(), kScreenW, kScreenH);
+}
+
+DisplayStats display_stats()
+{
+    return g_stats;
+}
+
+void display_stats_reset()
+{
+    g_stats = DisplayStats{};
 }
 
 }  // namespace mz

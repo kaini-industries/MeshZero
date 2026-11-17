@@ -80,6 +80,9 @@ public:
     // Short text for the state above.
     std::string offline_text();
     void resync();
+    // Applies one FromRadio payload to the model. Called for every frame that
+    // arrives on the link; public so tests can feed frames directly.
+    void handle_frame(const std::string& payload);
 
     // ---- state -------------------------------------------------------
     uint32_t my_num = 0;
@@ -165,7 +168,6 @@ private:
     void send_control(const std::string& request);
     uint32_t send_packet(uint32_t to, uint8_t channel, meshtastic_PortNum port, const uint8_t* payload, size_t len,
                          bool want_ack, bool want_response);
-    void on_frame(const std::string& payload);
     void on_packet(const meshtastic_MeshPacket& p);
     void on_text(const meshtastic_MeshPacket& p);
     void on_routing(const meshtastic_MeshPacket& p);
