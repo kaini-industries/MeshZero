@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #include "common/history.h"
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <unordered_map>
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -32,11 +34,22 @@ void HistoryWriter::write_line(const std::string& line)
     if (stat(path_.c_str(), &st) == 0 && static_cast<size_t>(st.st_size) > max_bytes_) {
         rename(path_.c_str(), (path_ + ".1").c_str());
     }
-    FILE* f = fopen(path_.c_str(), "ae");
-    if (!f) return;
-    fwrite(line.data(), 1, line.size(), f);
-    fclose(f);
-    chmod(path_.c_str(), 0644);
+    // Messages are private: the file is for the service and its group. The
+    // mode is set once, when the file is created, whatever the umask says.
+    int fd = open(path_.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) {
+        fd = open(path_.c_str(), O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0640);
+        if (fd >= 0) fchmod(fd, 0640);
+    }
+    if (fd < 0) return;
+    size_t done = 0;
+    while (done < line.size()) {
+        const ssize_t n = write(fd, line.data() + done, line.size() - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += static_cast<size_t>(n);
+    }
+    close(fd);
 }
 
 void HistoryWriter::append(const StoredMsg& m)
