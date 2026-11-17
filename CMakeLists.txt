@@ -60,6 +60,15 @@ add_executable(meshzerod
 target_link_libraries(meshzerod PRIVATE mz_common)
 target_compile_options(meshzerod PRIVATE -Wall -Wextra)
 
+# Preloaded into the radio daemon to keep its own API port on the loopback
+# interface (see src/shim/bindlocal.c). It is loaded into another program, so
+# it is built without the sanitizers whatever MESHZERO_SANITIZE says.
+add_library(mzbind SHARED src/shim/bindlocal.c)
+set_target_properties(mzbind PROPERTIES
+    COMPILE_OPTIONS "-Wall;-Wextra"
+    LINK_OPTIONS "$<$<CONFIG:Release>:-s>")
+target_link_libraries(mzbind PRIVATE ${CMAKE_DL_LIBS})
+
 # ---------------------------------------------------------------------- UI
 if(MESHZERO_BUILD_UI)
     include(FetchContent)

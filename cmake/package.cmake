@@ -38,6 +38,8 @@ else()
 endif()
 
 install(PROGRAMS packaging/radio-start DESTINATION /usr/lib/meshzero)
+# Keeps the radio daemon's own port on the loopback interface; radio-start preloads it.
+install(TARGETS mzbind LIBRARY DESTINATION /usr/lib/meshzero)
 install(FILES packaging/radio.yaml packaging/meshzero.conf DESTINATION /etc/meshzero)
 install(FILES packaging/meshzero.service DESTINATION /usr/lib/systemd/system)
 install(FILES packaging/tmpfiles.conf DESTINATION /usr/lib/tmpfiles.d RENAME meshzero.conf)
