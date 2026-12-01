@@ -123,6 +123,12 @@ class Radio:
         self.packet_id += 1
         return self.packet_id
 
+    def note(self, event):
+        """Appends a line to the event log, for tests that need to know what reached the radio."""
+        if self.args.event_log:
+            with open(self.args.event_log, "a") as log:
+                log.write(event + "\n")
+
     # ------------------------------------------------------------- nodes
     def user(self, num, short, long_name, hw, has_key=True):
         user = mesh_pb2.User(id="!%08x" % num, long_name=long_name, short_name=short,
@@ -257,6 +263,7 @@ class Radio:
         elif which == "set_channel":
             self.channels[admin.set_channel.index] = admin.set_channel
         print("admin:", which, flush=True)
+        self.note("admin %s" % which)
         self.ack(MY_NUM, packet.id, delay=0.1)
 
     # ---------------------------------------------------------- activity
@@ -349,8 +356,10 @@ class Radio:
                     msg.ParseFromString(frame)
                     which = msg.WhichOneof("payload_variant")
                     if which == "want_config_id":
+                        self.note("want_config")
                         self.send_config(msg.want_config_id)
                     elif which == "packet":
+                        self.note("packet %d %d" % (msg.packet.decoded.portnum, msg.packet.id))
                         self.on_packet(msg.packet)
             with self.lock:
                 self.conn = None
@@ -366,6 +375,7 @@ if __name__ == "__main__":
     parser.add_argument("--chatter-gap", type=float, default=0.7)
     parser.add_argument("--nodes", type=int, default=len(NODES) + 1,
                         help="size of the simulated mesh, this device included (default %(default)s)")
+    parser.add_argument("--event-log", help="append a line to this file for everything the radio is sent")
     parser.add_argument("--chatter-rate", type=float, default=0.0,
                         help="packets per second from random nodes, to simulate a busy mesh (default: none)")
     Radio(parser.parse_args()).serve()

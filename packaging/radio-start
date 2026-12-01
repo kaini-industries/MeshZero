@@ -5,5 +5,21 @@ BIN=/usr/lib/meshzero/meshtasticd
 if [ "${MESHZERO_USE_SYSTEM_MESHTASTICD:-0}" = "1" ] && [ -x /usr/bin/meshtasticd ]; then
     BIN=/usr/bin/meshtasticd
 fi
+MESHZERO_RADIO_PORT="${MESHZERO_RADIO_PORT:-4404}"
+export MESHZERO_RADIO_PORT
 mkdir -p -m 0700 /var/lib/meshzero/radio
-exec "$BIN" -p "${MESHZERO_RADIO_PORT:-4404}" -d /var/lib/meshzero/radio -c /etc/meshzero/radio.yaml
+
+# The daemon listens on every interface and has no setting for that, and it
+# drops the client it has when another connects. The shim keeps its port on
+# 127.0.0.1, so that only the MeshZero service on this device can reach it and
+# "Network access" stays the one way in from the network.
+SHIM=/usr/lib/meshzero/libmzbind.so
+if [ "${MESHZERO_RADIO_LOCAL_ONLY:-1}" = "0" ]; then
+    echo "meshzero: MESHZERO_RADIO_LOCAL_ONLY=0, the radio's port $MESHZERO_RADIO_PORT is open to the network" >&2
+elif [ -r "$SHIM" ]; then
+    LD_PRELOAD="$SHIM${LD_PRELOAD:+:$LD_PRELOAD}"
+    export LD_PRELOAD
+else
+    echo "meshzero: $SHIM is missing, the radio's port $MESHZERO_RADIO_PORT is open to the network" >&2
+fi
+exec "$BIN" -p "$MESHZERO_RADIO_PORT" -d /var/lib/meshzero/radio -c /etc/meshzero/radio.yaml

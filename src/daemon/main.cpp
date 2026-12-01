@@ -45,7 +45,17 @@ constexpr uint64_t kCacheFreshMs    = 20000;
 constexpr uint64_t kSyncTimeoutMs   = 20000;
 constexpr uint64_t kHeartbeatMs     = 60000;
 constexpr uint64_t kReconnectMs     = 1000;
-constexpr size_t kMaxClientBacklog  = 4 * 1024 * 1024;
+// A client that stops reading is dropped once this much is waiting for it.
+// A full configuration for 200 nodes is well under a tenth of this.
+constexpr size_t kMaxClientBacklog = 512 * 1024;
+// Connections served at once. The last slots are kept for this device, so the
+// app can always get in when the network has used up the rest.
+constexpr size_t kMaxClients         = 16;
+constexpr size_t kReservedLocalSlots = 2;
+constexpr uint64_t kAcceptPauseMs    = 1000;
+// The radio daemon serves one client and drops it when another connects.
+// Losing the link twice this quickly means something else is using its port.
+constexpr uint64_t kTakeoverWindowMs = 10000;
 
 volatile sig_atomic_t g_stop = 0;
 int g_verbose                = 0;
@@ -122,12 +132,20 @@ bool read_network_access()
     return ch == '1';
 }
 
+// Writes a small file in the state directory. Like the message history next
+// to it, it is created readable by the service's group and nobody else.
+bool write_state_file(const std::string& path, const std::string& text)
+{
+    const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+    if (fd < 0) return false;
+    const ssize_t n = write(fd, text.data(), text.size());
+    const bool ok   = n == static_cast<ssize_t>(text.size());
+    return close(fd) == 0 && ok;
+}
+
 bool write_flag(const std::string& path, bool on)
 {
-    FILE* f = fopen(path.c_str(), "w");
-    if (!f) return false;
-    fputs(on ? "1\n" : "0\n", f);
-    return fclose(f) == 0;
+    return write_state_file(path, on ? "1\n" : "0\n");
 }
 
 bool write_network_access(bool on)
@@ -210,6 +228,8 @@ private:
     uint16_t listen_port_;
 
     std::vector<int> listen_fds_;
+    uint64_t accept_pause_until_ms_ = 0;  // out of file descriptors: leave the listeners alone until then
+    uint64_t last_refusal_log_ms_   = 0;
     bool net_access_ = false;  // listen on bind_addr_ instead of loopback only
     uint64_t last_access_check_ms_ = 0;
     uint64_t last_radio_watch_ms_  = 0;
@@ -232,6 +252,7 @@ private:
     std::string upstream_out_;
     uint64_t next_connect_ms_   = 0;
     uint64_t last_heartbeat_ms_ = 0;
+    uint64_t last_link_lost_ms_ = 0;
 
     ConfigCache cache_;
     ConfigCache pending_;
@@ -316,7 +337,16 @@ void Proxy::upstream_connect()
 void Proxy::upstream_close(const char* why)
 {
     if (upstream_fd_ < 0) return;
-    if (!upstream_connecting_) logf("radio link lost (%s)", why);
+    if (!upstream_connecting_) {
+        logf("radio link lost (%s)", why);
+        const uint64_t now = now_ms();
+        if (last_link_lost_ms_ != 0 && now - last_link_lost_ms_ < kTakeoverWindowMs) {
+            logf("warning: the radio link was lost twice within %llu s. Another program may be connecting to the "
+                 "radio's own port %u; clients should use the API port %u instead",
+                 static_cast<unsigned long long>(kTakeoverWindowMs / 1000), upstream_port_, listen_port_);
+        }
+        last_link_lost_ms_ = now;
+    }
     close(upstream_fd_);
     upstream_fd_         = -1;
     upstream_connecting_ = false;
@@ -518,20 +548,42 @@ void Proxy::accept_client(int listen_fd)
         sockaddr_in addr{};
         socklen_t len = sizeof(addr);
         const int fd  = accept(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
-        if (fd < 0) return;
+        if (fd < 0) {
+            if (errno == EINTR || errno == ECONNABORTED) continue;
+            if (errno == EMFILE || errno == ENFILE) {
+                // The connection stays queued, so poll() would report it again
+                // at once and the loop would spin. Look away for a moment.
+                logf("out of file descriptors, not accepting clients for a moment");
+                accept_pause_until_ms_ = now_ms() + kAcceptPauseMs;
+            }
+            return;
+        }
+        char ip[32] = {};
+        inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip));
+        const std::string peer = std::string(ip) + ":" + std::to_string(ntohs(addr.sin_port));
+        sockaddr_in own{};
+        socklen_t own_len = sizeof(own);
+        getsockname(fd, reinterpret_cast<sockaddr*>(&own), &own_len);
+        const bool local = ntohl(own.sin_addr.s_addr) == INADDR_LOOPBACK && (ntohl(addr.sin_addr.s_addr) >> 24) == 127;
+        if (clients_.size() >= (local ? kMaxClients : kMaxClients - kReservedLocalSlots)) {
+            // Accepted and closed, so the caller is told now instead of
+            // waiting in the listen queue for a slot that may never come.
+            const uint64_t now = now_ms();
+            if (last_refusal_log_ms_ == 0 || now - last_refusal_log_ms_ > 5000) {
+                last_refusal_log_ms_ = now;
+                logf("client limit reached (%zu connected), refusing %s", clients_.size(), peer.c_str());
+            }
+            close(fd);
+            continue;
+        }
         set_nonblock(fd);
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
         auto c = std::make_unique<Client>();
         c->fd  = fd;
-        char ip[32] = {};
-        inet_ntop(AF_INET, &addr.sin_addr, ip, sizeof(ip));
-        c->peer      = std::string(ip) + ":" + std::to_string(ntohs(addr.sin_port));
-        sockaddr_in own{};
-        socklen_t own_len = sizeof(own);
-        getsockname(fd, reinterpret_cast<sockaddr*>(&own), &own_len);
-        c->local = ntohl(own.sin_addr.s_addr) == INADDR_LOOPBACK && (ntohl(addr.sin_addr.s_addr) >> 24) == 127;
+        c->peer      = peer;
+        c->local     = local;
         c->connected = now_ms();
         logf("client connected: %s", c->peer.c_str());
         const bool radio_down = upstream_fd_ < 0 || upstream_connecting_;
@@ -756,10 +808,7 @@ void Proxy::watch_radio(bool asked)
 
     if (status != radio_status_) {
         radio_status_ = status;
-        if (FILE* f = fopen((history_dir() + "/radio-status").c_str(), "w")) {
-            fprintf(f, "%s\n", status.c_str());
-            fclose(f);
-        }
+        write_state_file(history_dir() + "/radio-status", status + "\n");
         if (status == "nocap") logf("no LoRa cap attached, waiting for one");
     }
 }
@@ -1005,7 +1054,9 @@ void Proxy::run()
         }
 
         std::vector<pollfd> fds;
-        for (int fd : listen_fds_) fds.push_back({fd, POLLIN, 0});
+        if (now >= accept_pause_until_ms_) {
+            for (int fd : listen_fds_) fds.push_back({fd, POLLIN, 0});
+        }
         const size_t listeners = fds.size();
         if (upstream_fd_ >= 0) {
             short events = POLLIN;
@@ -1167,7 +1218,13 @@ int main(int argc, char** argv)
     signal(SIGPIPE, SIG_IGN);
     setvbuf(stderr, nullptr, _IOLBF, 0);
 
-    mkdir(history_dir().c_str(), 0755);
+    // The state directory holds the message history, so it is for the service
+    // and its group only (the package adds the device's user to that group).
+    mkdir(history_dir().c_str(), 0750);
+    // Earlier versions left these readable by everyone.
+    for (const char* name : {"messages.log", "messages.log.1", "network-access", "background", "radio-status"}) {
+        chmod((history_dir() + "/" + name).c_str(), 0640);
+    }
 
     Proxy proxy(radio_host, static_cast<uint16_t>(radio_port), bind_addr, static_cast<uint16_t>(listen_port));
     proxy.set_network_access(read_network_access());

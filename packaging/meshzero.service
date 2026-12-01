@@ -9,9 +9,11 @@ Conflicts=meshtasticd.service
 Type=simple
 User=meshzero
 Group=meshzero
-# Message history, plus the radio's node database and keys in radio/.
+# Message history, plus the radio's node database and keys in radio/. Open to
+# the service and its group only; the package adds the device's user to that
+# group so the app can read the history.
 StateDirectory=meshzero
-StateDirectoryMode=0755
+StateDirectoryMode=0750
 EnvironmentFile=-/etc/meshzero/meshzero.conf
 # Serves the API and runs the radio daemon while a LoRa cap is attached and
 # the radio is needed.
