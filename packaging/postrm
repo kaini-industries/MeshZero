@@ -13,5 +13,9 @@ if [ "$1" = "purge" ]; then
     if getent passwd meshzero >/dev/null; then
         deluser --system meshzero >/dev/null 2>&1 || true
     fi
+    # The group stays behind when it still has the device's user in it.
+    if getent group meshzero >/dev/null; then
+        delgroup meshzero >/dev/null 2>&1 || true
+    fi
 fi
 exit 0

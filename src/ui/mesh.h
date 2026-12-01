@@ -80,6 +80,9 @@ public:
     // Short text for the state above.
     std::string offline_text();
     void resync();
+    // Applies one FromRadio payload to the model. Called for every frame that
+    // arrives on the link; public so tests can feed frames directly.
+    void handle_frame(const std::string& payload);
 
     // ---- state -------------------------------------------------------
     uint32_t my_num = 0;
@@ -114,6 +117,14 @@ public:
     bool channel_enabled(int index) const;
     int total_unread() const;
     bool region_unset() const;
+    // Whether the radio sent this part of its configuration in the last sync.
+    // A settings page must not open without it: its working copy would be all
+    // zeros, and saving that would wipe the section on the radio. The tags
+    // are meshtastic_Config_*_tag and meshtastic_ModuleConfig_*_tag.
+    bool has_config(int config_tag) const;
+    bool has_module_config(int module_tag) const;
+    bool has_channel(int index) const;
+    bool has_owner() const;
     bool my_position(double& lat, double& lon) const;
     static bool node_position(const meshtastic_NodeInfo& n, double& lat, double& lon);
 
@@ -165,7 +176,6 @@ private:
     void send_control(const std::string& request);
     uint32_t send_packet(uint32_t to, uint8_t channel, meshtastic_PortNum port, const uint8_t* payload, size_t len,
                          bool want_ack, bool want_response);
-    void on_frame(const std::string& payload);
     void on_packet(const meshtastic_MeshPacket& p);
     void on_text(const meshtastic_MeshPacket& p);
     void on_routing(const meshtastic_MeshPacket& p);
@@ -176,6 +186,7 @@ private:
     void load_read_state();
     void save_read_state();
     void set_state(LinkState s);
+    void forget_unsent_config();
     uint32_t next_id();
 
     std::string host_ = "127.0.0.1";
@@ -192,6 +203,12 @@ private:
     uint32_t nonce_           = 0;
     uint32_t id_seq_          = 0;
     bool history_loaded_      = false;
+    // What the sync in progress has delivered so far, as bit masks by tag
+    // (configuration sections) and by index (channels).
+    uint32_t sync_config_   = 0;
+    uint32_t sync_modules_  = 0;
+    uint32_t sync_channels_ = 0;
+    uint32_t channels_seen_ = 0;  // channels received in the last complete sync
     std::string radio_note_;
     uint64_t cap_checked_ms_  = 0;
     bool has_active_          = false;
@@ -199,6 +216,19 @@ private:
     std::map<uint32_t, ChatKey> pending_acks_;  // packet id -> conversation
     std::map<uint32_t, uint32_t> trace_ids_;    // request id -> destination
 };
+
+// Whether a User record heard on the mesh may replace what is stored for
+// that node. This is the firmware's rule (NodeDB::updateUser): once a node's
+// 32-byte public key is known, a record carrying a different key, or none, is
+// dropped whole, so nobody can take over a known node's name or key. A record
+// that advertises this device's own key is dropped as well. `stored` and
+// `self` may be null.
+bool accept_user_update(const meshtastic_User* stored, const meshtastic_User& incoming, const meshtastic_User* self);
+
+// Why this security configuration must not be sent to the radio, or an empty
+// string. Without the private key the firmware would generate a new key pair,
+// and every node that knows this one would then refuse its messages.
+std::string security_save_error(const meshtastic_Config_SecurityConfig& cfg, bool licensed);
 
 const char* portnum_name(int portnum);
 const char* routing_error_name(int error);

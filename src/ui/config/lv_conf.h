@@ -26,6 +26,10 @@
 
 #define LV_USE_ASSERT_NULL 1
 #define LV_USE_ASSERT_MALLOC 1
+/* LVGL's default handler spins forever, which on the device is a frozen screen
+ * with no way out. Stop instead, so the launcher gets its screen back. */
+#define LV_ASSERT_HANDLER_INCLUDE <stdlib.h>
+#define LV_ASSERT_HANDLER abort();
 
 #define LV_FONT_MONTSERRAT_10 1
 #define LV_FONT_MONTSERRAT_12 1

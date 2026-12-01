@@ -104,6 +104,21 @@ std::vector<Opt> precision_opts()
 }
 
 const char* const kRestartNote = "Saved. Radio restarting.";
+const char* const kNotLoaded   = "The radio has not sent these settings yet";
+
+// Keeps an open page in step with the model: `current` returns the part of
+// the model the page edits, `cfg` is the page's working copy of it.
+template <class T, class Current>
+EditorHooks follow(std::shared_ptr<T> cfg, const pb_msgdesc_t* fields, Current current)
+{
+    EditorHooks hooks;
+    hooks.source = [fields, current]() {
+        const T now = current();
+        return pb_encode_msg(fields, now);
+    };
+    hooks.reload = [cfg, current]() { *cfg = current(); };
+    return hooks;
+}
 
 void send_config(Mesh& mesh, const meshtastic_Config& c)
 {
@@ -145,7 +160,11 @@ std::unique_ptr<Screen> page_user(App& app)
         },
         ""));
     f.push_back(f_info("Node ID", [&app]() { return node_id_str(app.mesh.my_num); }));
-    return make_editor(app, "Your node", std::move(f), [&app, cfg]() { app.mesh.set_owner(*cfg); });
+    return make_editor(app, "Your node", std::move(f), [&app, cfg]() { app.mesh.set_owner(*cfg); }, "",
+                       follow(cfg, meshtastic_User_fields, [&app]() {
+                           const meshtastic_NodeInfo* self = app.mesh.me();
+                           return self && self->has_user ? self->user : meshtastic_User{};
+                       }));
 }
 
 std::unique_ptr<Screen> page_lora(App& app)
@@ -177,7 +196,7 @@ std::unique_ptr<Screen> page_lora(App& app)
             c.payload_variant.lora  = *cfg;
             send_config(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_Config_LoRaConfig_fields, [&app]() { return app.mesh.config.lora; }));
 }
 
 std::unique_ptr<Screen> page_device(App& app)
@@ -221,7 +240,7 @@ std::unique_ptr<Screen> page_device(App& app)
             c.payload_variant.device  = *cfg;
             send_config(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_Config_DeviceConfig_fields, [&app]() { return app.mesh.config.device; }));
 }
 
 std::unique_ptr<Screen> page_position(App& app)
@@ -285,6 +304,16 @@ std::unique_ptr<Screen> page_position(App& app)
             a->toast("Fixed position cleared");
         },
         ""));
+    EditorHooks hooks;
+    hooks.source = [&app]() {
+        return pb_encode_msg(meshtastic_Config_PositionConfig_fields, app.mesh.config.position) + "|" +
+               pb_encode_msg(meshtastic_Channel_fields, app.mesh.channels[0]);
+    };
+    hooks.reload = [&app, cfg, primary, primary_changed]() {
+        *cfg             = app.mesh.config.position;
+        *primary         = app.mesh.channels[0];
+        *primary_changed = false;
+    };
     return make_editor(
         app, "Position & GPS", std::move(f),
         [&app, cfg, primary, primary_changed]() {
@@ -301,7 +330,7 @@ std::unique_ptr<Screen> page_position(App& app)
             }
             app.mesh.commit_edit();
         },
-        kRestartNote);
+        kRestartNote, std::move(hooks));
 }
 
 std::unique_ptr<Screen> page_power(App& app)
@@ -318,7 +347,7 @@ std::unique_ptr<Screen> page_power(App& app)
             c.payload_variant.power = *cfg;
             send_config(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_Config_PowerConfig_fields, [&app]() { return app.mesh.config.power; }));
 }
 
 std::unique_ptr<Screen> page_network(App& app)
@@ -347,7 +376,7 @@ std::unique_ptr<Screen> page_network(App& app)
             c.payload_variant.network = *cfg;
             send_config(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_Config_NetworkConfig_fields, [&app]() { return app.mesh.config.network; }));
 }
 
 std::unique_ptr<Screen> page_security(App& app)
@@ -368,6 +397,12 @@ std::unique_ptr<Screen> page_security(App& app)
     f.push_back(MZ_BOOL("Managed mode", is_managed, "Blocks local config changes"));
     f.push_back(MZ_BOOL("Legacy admin channel", admin_channel_enabled, "Insecure"));
     f.push_back(MZ_BOOL("Debug log over API", debug_log_api_enabled, ""));
+    EditorHooks hooks = follow(cfg, meshtastic_Config_SecurityConfig_fields, [&app]() { return app.mesh.config.security; });
+    // The working copy is sent back whole, private key included.
+    hooks.check = [&app, cfg]() {
+        const meshtastic_NodeInfo* self = app.mesh.me();
+        return security_save_error(*cfg, self && self->has_user && self->user.is_licensed);
+    };
     return make_editor(
         app, "Security", std::move(f),
         [&app, cfg]() {
@@ -376,7 +411,7 @@ std::unique_ptr<Screen> page_security(App& app)
             c.payload_variant.security = *cfg;
             send_config(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, std::move(hooks));
 }
 
 std::unique_ptr<Screen> page_mqtt(App& app)
@@ -415,7 +450,7 @@ std::unique_ptr<Screen> page_mqtt(App& app)
             c.payload_variant.mqtt    = *cfg;
             send_module(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_ModuleConfig_MQTTConfig_fields, [&app]() { return app.mesh.modules.mqtt; }));
 }
 
 std::unique_ptr<Screen> page_telemetry(App& app)
@@ -438,7 +473,7 @@ std::unique_ptr<Screen> page_telemetry(App& app)
             c.payload_variant.telemetry = *cfg;
             send_module(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_ModuleConfig_TelemetryConfig_fields, [&app]() { return app.mesh.modules.telemetry; }));
 }
 
 std::unique_ptr<Screen> page_neighbor(App& app)
@@ -456,7 +491,7 @@ std::unique_ptr<Screen> page_neighbor(App& app)
             c.payload_variant.neighbor_info = *cfg;
             send_module(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_ModuleConfig_NeighborInfoConfig_fields, [&app]() { return app.mesh.modules.neighbor_info; }));
 }
 
 std::unique_ptr<Screen> page_store_forward(App& app)
@@ -477,7 +512,7 @@ std::unique_ptr<Screen> page_store_forward(App& app)
             c.payload_variant.store_forward = *cfg;
             send_module(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_ModuleConfig_StoreForwardConfig_fields, [&app]() { return app.mesh.modules.store_forward; }));
 }
 
 std::unique_ptr<Screen> page_range_test(App& app)
@@ -495,7 +530,7 @@ std::unique_ptr<Screen> page_range_test(App& app)
             c.payload_variant.range_test = *cfg;
             send_module(app.mesh, c);
         },
-        kRestartNote);
+        kRestartNote, follow(cfg, meshtastic_ModuleConfig_RangeTestConfig_fields, [&app]() { return app.mesh.modules.range_test; }));
 }
 
 // --------------------------------------------------------------- channels
@@ -517,7 +552,7 @@ std::string channel_url(const Mesh& mesh, int only_index)
         if (only_index >= 0 && i != only_index) continue;
         set.settings[set.settings_count++] = mesh.channels[i].settings;
     }
-    set.has_lora_config = true;
+    set.has_lora_config = mesh.config.has_lora;
     set.lora_config     = mesh.config.lora;
     uint8_t buffer[meshtastic_ChannelSet_size];
     pb_ostream_t stream = pb_ostream_from_buffer(buffer, sizeof(buffer));
@@ -571,11 +606,16 @@ std::string add_channels_from_url(Mesh& mesh, const std::string& url)
 
 std::unique_ptr<Screen> page_channel(App& app, int index)
 {
-    auto cfg = std::make_shared<meshtastic_Channel>(app.mesh.channels[index]);
-    cfg->index        = static_cast<int8_t>(index);
-    cfg->has_settings = true;
-    if (index == 0) cfg->role = meshtastic_Channel_Role_PRIMARY;
-    App* a = &app;
+    // The slot as the page edits it: always with settings, and slot 0 is the primary.
+    const auto current = [&app, index]() {
+        meshtastic_Channel c = app.mesh.channels[index];
+        c.index              = static_cast<int8_t>(index);
+        c.has_settings       = true;
+        if (index == 0) c.role = meshtastic_Channel_Role_PRIMARY;
+        return c;
+    };
+    auto cfg = std::make_shared<meshtastic_Channel>(current());
+    App* a   = &app;
     std::vector<Field> f;
     if (index > 0) {
         f.push_back(f_bool(
@@ -658,11 +698,14 @@ std::unique_ptr<Screen> page_channel(App& app, int index)
             a->push(make_qr(*a, "Share channel", channel_url(a->mesh, index)));
         },
         ""));
-    return make_editor(app, "Channel " + std::to_string(index), std::move(f), [a, cfg]() {
-        a->mesh.begin_edit();
-        a->mesh.set_channel(*cfg);
-        a->mesh.commit_edit();
-    });
+    return make_editor(
+        app, "Channel " + std::to_string(index), std::move(f),
+        [a, cfg]() {
+            a->mesh.begin_edit();
+            a->mesh.set_channel(*cfg);
+            a->mesh.commit_edit();
+        },
+        "", follow(cfg, meshtastic_Channel_fields, current));
 }
 
 class ChannelsScreen : public Screen {
@@ -710,7 +753,11 @@ public:
         if (key.k != K::Enter) return false;
         const int i = list_->selected();
         if (i < kMaxChannels) {
-            app.push(page_channel(app, i));
+            if (mesh.has_channel(i)) {
+                app.push(page_channel(app, i));
+            } else {
+                app.toast(kNotLoaded, true);
+            }
         } else if (i == kMaxChannels) {
             app.push(make_qr(app, "Share channels", channel_url(mesh, -1)));
         } else {
@@ -777,6 +824,11 @@ public:
             app.toast("Radio offline", true);
             return true;
         }
+        // The whole LoRa section is sent back with the region changed.
+        if (!mesh.has_config(meshtastic_Config_lora_tag)) {
+            app.toast(kNotLoaded, true);
+            return true;
+        }
         meshtastic_Config c     = meshtastic_Config_init_zero;
         c.which_payload_variant = meshtastic_Config_lora_tag;
         c.payload_variant.lora  = mesh.config.lora;
@@ -821,31 +873,44 @@ public:
         };
         App* a   = &app;
         Mesh* m  = &mesh;
-        const auto open = [a](std::unique_ptr<Screen> (*page)(App&)) {
-            return [a, page]() {
+        // A page works on a copy of one part of the radio's settings and sends
+        // the whole copy back, so it only opens once that part has arrived.
+        using Loaded    = std::function<bool(const Mesh&)>;
+        const auto open = [a](std::unique_ptr<Screen> (*page)(App&), Loaded loaded) {
+            return [a, page, loaded]() {
                 if (!a->mesh.ever_ready()) {
                     a->toast("Radio offline", true);
+                    return;
+                }
+                if (!loaded(a->mesh)) {
+                    a->toast(kNotLoaded, true);
                     return;
                 }
                 a->push(page(*a));
             };
         };
+        const auto config = [](int tag) -> Loaded { return [tag](const Mesh& mesh) { return mesh.has_config(tag); }; };
+        const auto module = [](int tag) -> Loaded { return [tag](const Mesh& mesh) { return mesh.has_module_config(tag); }; };
 
         header("Radio");
-        entry("Region", region_name(mesh.config.lora.region), [a]() { a->push(make_region_picker(*a, false)); });
-        entry("LoRa radio", mesh.preset_name(), open(page_lora));
+        entry("Region", region_name(mesh.config.lora.region),
+              open([](App& app) { return make_region_picker(app, false); }, config(meshtastic_Config_lora_tag)));
+        entry("LoRa radio", mesh.preset_name(), open(page_lora, config(meshtastic_Config_lora_tag)));
         int enabled = 0;
         for (int i = 0; i < kMaxChannels; ++i) enabled += mesh.channel_enabled(i) ? 1 : 0;
         entry("Channels", std::to_string(enabled) + " of 8", [a]() { a->push(make_channels(*a)); });
         header("This node");
-        entry("Your node", mesh.long_name(mesh.my_num), open(page_user));
-        entry("Device", role_name(mesh.config.device.role), open(page_device));
+        entry("Your node", mesh.long_name(mesh.my_num), open(page_user, [](const Mesh& mesh) { return mesh.has_owner(); }));
+        entry("Device", role_name(mesh.config.device.role), open(page_device, config(meshtastic_Config_device_tag)));
         entry("Position & GPS",
               mesh.config.position.gps_mode == meshtastic_Config_PositionConfig_GpsMode_ENABLED ? "GPS on" : "GPS off",
-              open(page_position));
-        entry("Power", "", open(page_power));
-        entry("Network", "", open(page_network));
-        entry("Security", "", open(page_security));
+              open(page_position, [](const Mesh& mesh) {
+                  // The page also edits the primary channel's shared accuracy.
+                  return mesh.has_config(meshtastic_Config_position_tag) && mesh.has_channel(0);
+              }));
+        entry("Power", "", open(page_power, config(meshtastic_Config_power_tag)));
+        entry("Network", "", open(page_network, config(meshtastic_Config_network_tag)));
+        entry("Security", "", open(page_security, config(meshtastic_Config_security_tag)));
         entry("Run in background", mesh.background == 0 ? "off" : "on", [a, m]() {
             if (m->background < 0) {
                 a->toast("Radio offline", true);
@@ -867,11 +932,14 @@ public:
                                  {"Off", "On"}, [m](int c) { m->set_network_access(c == 1); }));
         });
         header("Modules");
-        entry("MQTT", mesh.modules.mqtt.enabled ? "on" : "off", open(page_mqtt));
-        entry("Telemetry", "", open(page_telemetry));
-        entry("Neighbor info", mesh.modules.neighbor_info.enabled ? "on" : "off", open(page_neighbor));
-        entry("Store & forward", mesh.modules.store_forward.enabled ? "on" : "off", open(page_store_forward));
-        entry("Range test", mesh.modules.range_test.enabled ? "on" : "off", open(page_range_test));
+        entry("MQTT", mesh.modules.mqtt.enabled ? "on" : "off", open(page_mqtt, module(meshtastic_ModuleConfig_mqtt_tag)));
+        entry("Telemetry", "", open(page_telemetry, module(meshtastic_ModuleConfig_telemetry_tag)));
+        entry("Neighbor info", mesh.modules.neighbor_info.enabled ? "on" : "off",
+              open(page_neighbor, module(meshtastic_ModuleConfig_neighbor_info_tag)));
+        entry("Store & forward", mesh.modules.store_forward.enabled ? "on" : "off",
+              open(page_store_forward, module(meshtastic_ModuleConfig_store_forward_tag)));
+        entry("Range test", mesh.modules.range_test.enabled ? "on" : "off",
+              open(page_range_test, module(meshtastic_ModuleConfig_range_test_tag)));
         header("Maintenance");
         entry("Restart radio", "", [a, m]() {
             a->push(make_confirm(*a, "Restart radio", "Restart the radio?",

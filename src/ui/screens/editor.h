@@ -51,9 +51,26 @@ Field f_text(const std::string& label, std::function<std::string()> get,
 Field f_action(const std::string& label, std::function<void()> run, const std::string& help = "",
                bool marks_dirty = false);
 
+// Optional behaviour of an editor page. All of it may be left empty.
+struct EditorHooks {
+    // Encodes what the model holds right now for the things this page edits.
+    // When that changes underneath an open page, the page calls `reload` if
+    // nothing was edited yet, and otherwise says that somebody else changed
+    // the settings.
+    std::function<std::string()> source;
+    // Copies the model's values into the working copy again.
+    std::function<void()> reload;
+    // Returns why the page must not be saved, or an empty string.
+    std::function<std::string()> check;
+    // Set by one of the page's own actions when it changes the model
+    // directly, so the editor does not take that for somebody else's change.
+    std::shared_ptr<bool> own_change = std::make_shared<bool>(false);
+};
+
 // `save` is called once when the user confirms; it should send the working copy.
 std::unique_ptr<Screen> make_editor(App& app, const std::string& title, std::vector<Field> fields,
-                                    std::function<void()> save, const std::string& saved_note = "");
+                                    std::function<void()> save, const std::string& saved_note = "",
+                                    EditorHooks hooks = {});
 
 // Binds a field to a member of a shared working copy named `cfg`.
 #define MZ_BOOL(label, member, help) \

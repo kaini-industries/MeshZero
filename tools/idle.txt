@@ -1,0 +1,29 @@
+# Checks that an interface nobody is touching redraws next to nothing. Run it
+# against a quiet mesh, at both mesh sizes:
+#
+#   tools/uitest.sh tools/idle.txt --quiet-mesh
+#   tools/uitest.sh tools/idle.txt --quiet-mesh --nodes 200
+#
+# The budgets are in pixels; the whole screen is 54400.
+wait-sync 30000
+# Let the first sync settle and any notice expire.
+wait 6000
+
+# Chats: only the clock in the top bar may change.
+stats-reset
+wait 5000
+expect-flush-max 2500
+
+# Nodes: the clock, and at most one update of the "last heard" ages.
+key tab
+wait 1000
+stats-reset
+wait 5000
+expect-flush-max 50000
+
+# Radio: the clock, and at most one update of the GPS fix age.
+key tab tab
+wait 1000
+stats-reset
+wait 5000
+expect-flush-max 12000

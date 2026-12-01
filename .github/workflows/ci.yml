@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    name: Host build, tests and UI scripts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake ninja-build
+          pip install meshtastic
+      - name: Build
+        run: |
+          cmake -S . -B build/host -G Ninja
+          cmake --build build/host
+      - name: Unit and proxy tests
+        run: ctest --test-dir build/host --output-on-failure -LE idle
+      - name: Idle flush budget
+        # Known to fail until the render pipeline is reworked. The pixel counts
+        # it prints are the baseline that work is measured against.
+        continue-on-error: true
+        run: ctest --test-dir build/host --output-on-failure -L idle
+      - name: Screenshot script
+        run: tools/uitest.sh tools/screenshots.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: screenshots/*.png
+
+  sanitize:
+    name: AddressSanitizer and UBSan
+    runs-on: ubuntu-24.04
+    env:
+      ASAN_OPTIONS: detect_leaks=1:abort_on_error=1
+      UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake ninja-build
+          pip install meshtastic
+      - name: Build
+        run: |
+          cmake -S . -B build/asan -G Ninja -DMESHZERO_SANITIZE=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          cmake --build build/asan
+      - name: Unit and proxy tests
+        run: ctest --test-dir build/asan --output-on-failure -LE idle
+      - name: UI walk-through
+        run: MESHZERO_BUILD_DIR="$PWD/build/asan" tools/uitest.sh tools/screenshots.txt

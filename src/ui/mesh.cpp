@@ -204,6 +204,7 @@ void Mesh::request_config()
     req.want_config_id        = nonce_;
     send_to_radio(req);
     sync_start_ms_ = now_ms();
+    sync_config_ = sync_modules_ = sync_channels_ = 0;
 }
 
 void Mesh::resync()
@@ -245,7 +246,7 @@ void Mesh::poll()
             const ssize_t n = recv(fd_, buf, sizeof(buf), 0);
             if (n > 0) {
                 last_rx_ms_ = now;
-                parser_.feed(buf, static_cast<size_t>(n), [this](const std::string& p) { on_frame(p); });
+                parser_.feed(buf, static_cast<size_t>(n), [this](const std::string& p) { handle_frame(p); });
             } else if (n == 0) {
                 disconnect("closed");
                 return;
@@ -289,7 +290,7 @@ void Mesh::poll()
 
 // ----------------------------------------------------------------- frames
 
-void Mesh::on_frame(const std::string& payload)
+void Mesh::handle_frame(const std::string& payload)
 {
     meshtastic_FromRadio msg = meshtastic_FromRadio_init_zero;
     if (!pb_decode_msg(meshtastic_FromRadio_fields, payload, msg)) return;
@@ -301,6 +302,10 @@ void Mesh::on_frame(const std::string& payload)
                 nodes.clear();
                 chats.clear();
                 history_loaded_ = false;
+                config          = meshtastic_LocalConfig{};
+                modules         = meshtastic_LocalModuleConfig{};
+                for (auto& c : channels) c = meshtastic_Channel{};
+                channels_seen_ = 0;
             }
             my_info = msg.my_info;
             my_num  = msg.my_info.my_node_num;
@@ -318,6 +323,8 @@ void Mesh::on_frame(const std::string& payload)
         case meshtastic_FromRadio_channel_tag:
             if (msg.channel.index >= 0 && msg.channel.index < kMaxChannels) {
                 channels[msg.channel.index] = msg.channel;
+                sync_channels_ |= 1u << msg.channel.index;
+                channels_seen_ |= 1u << msg.channel.index;
                 ensure_channel_chats();
                 ++rev_config;
                 ++rev_chats;
@@ -361,6 +368,7 @@ void Mesh::on_frame(const std::string& payload)
                 default:
                     break;
             }
+            if (c.which_payload_variant < 32) sync_config_ |= 1u << c.which_payload_variant;
             ++rev_config;
             break;
         }
@@ -390,11 +398,13 @@ void Mesh::on_frame(const std::string& payload)
                 default:
                     break;
             }
+            if (c.which_payload_variant < 32) sync_modules_ |= 1u << c.which_payload_variant;
             ++rev_config;
             break;
         }
         case meshtastic_FromRadio_config_complete_id_tag:
             if (msg.config_complete_id == nonce_) {
+                forget_unsent_config();
                 ensure_channel_chats();
                 if (!history_loaded_) load_history();
                 ever_ready_ = true;
@@ -417,6 +427,27 @@ void Mesh::on_frame(const std::string& payload)
         default:
             break;
     }
+}
+
+// A section the radio left out of a complete sync is not known any more, even
+// if an earlier sync (before a reset, say) delivered it.
+void Mesh::forget_unsent_config()
+{
+    const auto sent = [](uint32_t mask, int tag) { return (mask >> tag) & 1u; };
+    config.has_device    = config.has_device && sent(sync_config_, meshtastic_Config_device_tag);
+    config.has_position  = config.has_position && sent(sync_config_, meshtastic_Config_position_tag);
+    config.has_power     = config.has_power && sent(sync_config_, meshtastic_Config_power_tag);
+    config.has_network   = config.has_network && sent(sync_config_, meshtastic_Config_network_tag);
+    config.has_display   = config.has_display && sent(sync_config_, meshtastic_Config_display_tag);
+    config.has_lora      = config.has_lora && sent(sync_config_, meshtastic_Config_lora_tag);
+    config.has_bluetooth = config.has_bluetooth && sent(sync_config_, meshtastic_Config_bluetooth_tag);
+    config.has_security  = config.has_security && sent(sync_config_, meshtastic_Config_security_tag);
+    modules.has_mqtt          = modules.has_mqtt && sent(sync_modules_, meshtastic_ModuleConfig_mqtt_tag);
+    modules.has_telemetry     = modules.has_telemetry && sent(sync_modules_, meshtastic_ModuleConfig_telemetry_tag);
+    modules.has_neighbor_info = modules.has_neighbor_info && sent(sync_modules_, meshtastic_ModuleConfig_neighbor_info_tag);
+    modules.has_store_forward = modules.has_store_forward && sent(sync_modules_, meshtastic_ModuleConfig_store_forward_tag);
+    modules.has_range_test    = modules.has_range_test && sent(sync_modules_, meshtastic_ModuleConfig_range_test_tag);
+    channels_seen_            = sync_channels_;
 }
 
 void Mesh::ensure_channel_chats()
@@ -496,16 +527,24 @@ void Mesh::on_packet(const meshtastic_MeshPacket& p)
             on_routing(p);
             break;
         case meshtastic_PortNum_NODEINFO_APP: {
+            // Our own record only ever comes from the radio itself. A packet
+            // that claims to be from this node is somebody else's.
+            if (p.from == 0 || p.from == my_num) break;
             meshtastic_User user = meshtastic_User_init_zero;
-            if (p.from != 0 && pb_decode_msg(meshtastic_User_fields, data, len, user)) {
-                meshtastic_NodeInfo& n = nodes[p.from];
-                n.num                  = p.from;
-                n.has_user             = true;
-                n.user                 = user;
-                n.channel              = p.channel;
-                ++rev_nodes;
-                ++rev_chats;
+            if (!pb_decode_msg(meshtastic_User_fields, data, len, user)) break;
+            const meshtastic_NodeInfo* known = node(p.from);
+            const meshtastic_NodeInfo* self  = me();
+            if (!accept_user_update(known && known->has_user ? &known->user : nullptr, user,
+                                    self && self->has_user ? &self->user : nullptr)) {
+                break;
             }
+            meshtastic_NodeInfo& n = nodes[p.from];
+            n.num                  = p.from;
+            n.has_user             = true;
+            n.user                 = user;
+            n.channel              = p.channel;
+            ++rev_nodes;
+            ++rev_chats;
             break;
         }
         case meshtastic_PortNum_POSITION_APP: {
@@ -1112,6 +1151,76 @@ int Mesh::total_unread() const
 bool Mesh::region_unset() const
 {
     return config.has_lora && config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+}
+
+bool Mesh::has_config(int config_tag) const
+{
+    switch (config_tag) {
+        case meshtastic_Config_device_tag:
+            return config.has_device;
+        case meshtastic_Config_position_tag:
+            return config.has_position;
+        case meshtastic_Config_power_tag:
+            return config.has_power;
+        case meshtastic_Config_network_tag:
+            return config.has_network;
+        case meshtastic_Config_display_tag:
+            return config.has_display;
+        case meshtastic_Config_lora_tag:
+            return config.has_lora;
+        case meshtastic_Config_bluetooth_tag:
+            return config.has_bluetooth;
+        case meshtastic_Config_security_tag:
+            return config.has_security;
+        default:
+            return false;
+    }
+}
+
+bool Mesh::has_module_config(int module_tag) const
+{
+    switch (module_tag) {
+        case meshtastic_ModuleConfig_mqtt_tag:
+            return modules.has_mqtt;
+        case meshtastic_ModuleConfig_telemetry_tag:
+            return modules.has_telemetry;
+        case meshtastic_ModuleConfig_neighbor_info_tag:
+            return modules.has_neighbor_info;
+        case meshtastic_ModuleConfig_store_forward_tag:
+            return modules.has_store_forward;
+        case meshtastic_ModuleConfig_range_test_tag:
+            return modules.has_range_test;
+        default:
+            return false;
+    }
+}
+
+bool Mesh::has_channel(int index) const
+{
+    return index >= 0 && index < kMaxChannels && ((channels_seen_ >> index) & 1u);
+}
+
+bool Mesh::has_owner() const
+{
+    const meshtastic_NodeInfo* self = me();
+    return self && self->has_user;
+}
+
+bool accept_user_update(const meshtastic_User* stored, const meshtastic_User& incoming, const meshtastic_User* self)
+{
+    const auto same_key = [](const meshtastic_User& a, const meshtastic_User& b) {
+        return a.public_key.size == 32 && b.public_key.size == 32 && memcmp(a.public_key.bytes, b.public_key.bytes, 32) == 0;
+    };
+    if (self && same_key(*self, incoming)) return false;
+    if (stored && stored->public_key.size == 32 && !same_key(*stored, incoming)) return false;
+    return true;
+}
+
+std::string security_save_error(const meshtastic_Config_SecurityConfig& cfg, bool licensed)
+{
+    // A licensed (ham) node runs without encryption and has no key pair.
+    if (licensed || cfg.private_key.size == 32) return "";
+    return "The radio did not send this node's private key. Saving would replace its keys, so nothing was saved.";
 }
 
 bool Mesh::node_position(const meshtastic_NodeInfo& n, double& lat, double& lon)

@@ -14,6 +14,23 @@ if [ "$1" = "configure" ]; then
             adduser meshzero "$grp" >/dev/null 2>&1 || true
         fi
     done
+    # The app runs as the device's user, not as the service, and reads the
+    # message history from the service's state directory. That directory is
+    # closed to everyone else, so the user joins the service's group. It
+    # applies from that user's next login, in practice the next boot.
+    app_user=$(getent passwd 1000 | cut -d: -f1)
+    if [ -n "$app_user" ]; then
+        adduser "$app_user" meshzero >/dev/null 2>&1 || true
+    fi
+    # Earlier versions left the directory and the history readable by everyone.
+    if [ -d /var/lib/meshzero ]; then
+        chmod 0750 /var/lib/meshzero || true
+        for f in messages.log messages.log.1 network-access background radio-status; do
+            if [ -f "/var/lib/meshzero/$f" ]; then
+                chmod 0640 "/var/lib/meshzero/$f" || true
+            fi
+        done
+    fi
     if command -v systemd-tmpfiles >/dev/null 2>&1; then
         systemd-tmpfiles --create /usr/lib/tmpfiles.d/meshzero.conf >/dev/null 2>&1 || true
     fi
